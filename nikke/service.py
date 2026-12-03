@@ -15,7 +15,7 @@ from .feed import Entry, FeedError, RSSClient
 from .image_fallback import ImageFallbackService, original_image_pages
 from .presentation import display_entry
 from .store import Store
-from .translation import ReferencePending, TranslationValidationError
+from .translation import ReferencePending, TranslationValidationError, translation_images
 
 SHANGHAI = timezone(timedelta(hours=8))
 SEND_TIMEOUT = 120
@@ -324,9 +324,10 @@ class Service:
             media_entry = replace(entry, images=translated.entry.images)
         elif "text" in parts and snapshots:
             images = tuple(json.loads(snapshots[0].split(":", 1)[1]))
-            media_entry = replace(entry, images=images or entry.images)
-            if not images and entry.images and queue_id is not None:
-                await asyncio.to_thread(self.store.set_translation_media, queue_id, entry.images)
+            selected = translation_images(entry, images, self.logger)
+            media_entry = replace(entry, images=selected)
+            if selected != images and queue_id is not None:
+                await asyncio.to_thread(self.store.set_translation_media, queue_id, selected)
 
         async def mark(part):
             if queue_id is not None:

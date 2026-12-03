@@ -8,6 +8,7 @@ import time
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, replace
+from urllib.parse import urlsplit
 
 from .config import OFFICIAL_OPENID
 from .feed import Entry, FeedError
@@ -247,6 +248,30 @@ def parse_translation(text, original, reference, *, warnings=None, remove_promot
     return {"title": display_text(result["title"]), "text": display_text(result["text"])}
 
 
+def translation_images(entry, preferred, logger):
+    """Ignore the official CDN's explicit unavailable-image placeholder."""
+    def available(images):
+        return tuple(
+            url for url in images
+            if not (
+                (parts := urlsplit(url)).hostname == "sg-cdn.blablalink.com"
+                and parts.path == "/standalonesite/assets/common/pic_violation3x.png"
+            )
+        )
+
+    selected = available(preferred)
+    if selected:
+        return selected
+    original = available(entry.images)
+    if preferred:
+        logger.warning(
+            "[NIKKE] 繁中配图均为 VIOLATION 占位图，%s：动态=%s",
+            f"回退到原语言配图（{len(original)} 张）" if original else "原语言无可用配图",
+            entry.id,
+        )
+    return original
+
+
 class Translator:
     def __init__(self, context, settings, store, client, logger, clock=time.time):
         self.context, self.settings, self.store = context, settings, store
@@ -334,11 +359,12 @@ class Translator:
             key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
             cached = await asyncio.to_thread(self.store.translation_cached, key)
             if cached:
-                if not cached["images"] and entry.images:
-                    cached["images"] = list(entry.images)
+                images = translation_images(entry, cached["images"], self.logger)
+                if list(images) != cached["images"]:
+                    cached["images"] = list(images)
                     await asyncio.to_thread(self.store.save_translation, key, cached)
                 return Translated(
-                    replace(entry, **cached["content"], images=tuple(cached["images"])),
+                    replace(entry, **cached["content"], images=images),
                     cached["referenced"],
                     cached["reference_link"],
                 )
@@ -446,13 +472,14 @@ class Translator:
                 raise
             except Exception as exc:
                 raise FeedError("翻译调用失败，保留任务重试：" + type(exc).__name__) from None
+            images = translation_images(entry, reference.images if reference else (), self.logger)
             await asyncio.to_thread(
                 self.store.save_translation,
                 key,
                 {
                     "content": content,
                     "referenced": reference is not None,
-                    "images": reference.images if reference and reference.images else entry.images,
+                    "images": images,
                     "reference_link": reference.link if reference else "",
                 },
             )
@@ -467,7 +494,7 @@ class Translator:
                 replace(
                     entry,
                     **content,
-                    images=reference.images if reference and reference.images else entry.images,
+                    images=images,
                 ),
                 reference is not None,
                 reference.link if reference else "",

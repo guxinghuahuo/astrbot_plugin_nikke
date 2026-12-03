@@ -21,6 +21,7 @@ from nikke.translation import (
 
 LOG = logging.getLogger("translation-test")
 TARGET = "qq:GroupMessage:1"
+VIOLATION_COVER = "https://sg-cdn.blablalink.com/standalonesite/assets/common/pic_violation3x.png"
 
 
 def post(language="en", ident="9223372036854775807", **changes):
@@ -860,18 +861,40 @@ def test_translated_video_uses_same_post_chinese_youtube_cover_from_old_archive(
         f.db.close()
 
 
-def test_reference_without_images_keeps_original_images(tmp_path):
+@pytest.mark.parametrize(
+    "reference_images,expected",
+    [
+        ((), post().images),
+        ((VIOLATION_COVER,), post().images),
+        ((VIOLATION_COVER, *reference().images), reference().images),
+    ],
+)
+def test_reference_without_usable_images_keeps_original_images(
+    tmp_path, caplog, reference_images, expected
+):
     f = fixture(tmp_path)
-    f.rss.fetch.return_value = [replace(reference(), images=())]
+    f.rss.fetch.return_value = [replace(reference(), images=reference_images)]
     try:
         value = asyncio.run(f.translator.render(f.sub, post(), TARGET))
-        assert value.referenced and value.entry.images == post().images
+        assert value.referenced and value.entry.images == expected
+        warnings = [
+            record for record in caplog.records
+            if record.levelno == logging.WARNING and "VIOLATION" in record.message
+        ]
+        if reference_images == (VIOLATION_COVER,):
+            warning, = warnings
+            assert post().id in warning.message and "回退到原语言配图" in warning.message
+        else:
+            assert not warnings
     finally:
         f.db.close()
 
 
 @pytest.mark.parametrize("referenced", [True, False])
-def test_old_empty_media_translation_cache_is_repaired_without_new_model_call(tmp_path, referenced):
+@pytest.mark.parametrize("cached_images", [[], [VIOLATION_COVER]])
+def test_old_unusable_media_translation_cache_is_repaired_without_new_model_call(
+    tmp_path, caplog, referenced, cached_images
+):
     f = fixture(tmp_path, wait=0)
     if not referenced:
         f.rss.fetch.return_value = []
@@ -883,7 +906,7 @@ def test_old_empty_media_translation_cache_is_repaired_without_new_model_call(tm
         await f.translator.render(f.sub, post(), TARGET)
         row = f.db.db.execute("SELECT cache_key,payload FROM translation_cache").fetchone()
         cached = json.loads(row["payload"])
-        cached["images"] = []  # simulate v0.1.28's persisted empty media selection
+        cached["images"] = cached_images  # simulate a persisted unusable media selection
         f.db.save_translation(row["cache_key"], cached)
         f.create.side_effect = AssertionError("must reuse translation")
         f.rss.fetch.side_effect = AssertionError("must not wait for reference again")
@@ -892,6 +915,12 @@ def test_old_empty_media_translation_cache_is_repaired_without_new_model_call(tm
         assert value.entry.images == post().images and value.referenced == referenced
         assert f.db.translation_cached(row["cache_key"])["images"] == list(post().images)
         assert f.create.await_count == 1
+        await new.render(f.sub, post(), TARGET)
+        warnings = [r for r in caplog.records if "VIOLATION" in r.message]
+        assert len(warnings) == int(bool(cached_images))
+        if warnings:
+            assert warnings[0].levelno == logging.WARNING
+            assert "回退到原语言配图" in warnings[0].message and post().id in warnings[0].message
 
     try:
         asyncio.run(run())
@@ -899,7 +928,10 @@ def test_old_empty_media_translation_cache_is_repaired_without_new_model_call(tm
         f.db.close()
 
 
-def test_pending_old_empty_media_snapshot_resumes_original_images_without_repeating_text(tmp_path):
+@pytest.mark.parametrize("snapshot", [[], [VIOLATION_COVER]])
+def test_pending_unusable_media_snapshot_resumes_original_images_without_repeating_text(
+    tmp_path, caplog, snapshot
+):
     f = fixture(tmp_path)
     sender = AsyncMock()
     translator = AsyncMock(side_effect=AssertionError("text already sent"))
@@ -911,13 +943,18 @@ def test_pending_old_empty_media_snapshot_resumes_original_images_without_repeat
         f.db.ingest(f.sub, [], 1, 300)
         f.db.ingest(f.sub, [post()], 1000, 300)
         item = f.db.due(1000)[0]
-        f.db.set_translation_media(item["queue_id"], [])
+        f.db.set_translation_media(item["queue_id"], snapshot)
         f.db.part_sent(item["queue_id"], "text")
         await service.deliver_once()
         translator.assert_not_awaited()
         assert sender.await_count == 1 and sender.call_args.args[1:] == ("", [b"image"])
         f.rss.image.assert_awaited_once_with(post().images[0])
         assert f.db.status(f.sub.key)["pending"] == 0
+        warnings = [r for r in caplog.records if "VIOLATION" in r.message]
+        assert len(warnings) == int(bool(snapshot))
+        if warnings:
+            assert warnings[0].levelno == logging.WARNING
+            assert post().id in warnings[0].message and "回退到原语言配图" in warnings[0].message
 
     try:
         asyncio.run(run())
