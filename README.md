@@ -6,7 +6,7 @@
 
 **把妮姬资讯、角色技能与珍藏品查询，带进你的群聊。**
 
-[![Version](https://img.shields.io/badge/版本-v1.4.5-17675f?style=for-the-badge)](https://github.com/guxinghuahuo/astrbot_plugin_nikke/releases/tag/v1.4.5)
+[![Version](https://img.shields.io/badge/版本-v1.4.6-17675f?style=for-the-badge)](https://github.com/guxinghuahuo/astrbot_plugin_nikke/releases/tag/v1.4.6)
 [![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.10.4-182e48?style=for-the-badge)](https://github.com/AstrBotDevs/AstrBot)
 [![OneBot](https://img.shields.io/badge/OneBot-v11-52b7a5?style=for-the-badge)](#环境与配置)
 [![License](https://img.shields.io/badge/License-MIT-758394?style=for-the-badge)](LICENSE)
@@ -28,7 +28,7 @@
     </td>
     <td align="center" width="50%" valign="top">
       <p><b>角色技能图片回复</b></p>
-      <a href="docs/images/character-skills-preview.png"><img src="docs/images/character-skills-preview.png" alt="拉普拉斯7级技能、珍藏品阶段3的资料卡，页脚含作者及项目地址" width="360"></a>
+      <a href="docs/images/character-skills-preview.png"><img src="docs/images/character-skills-preview.png" alt="拉普拉斯7级技能、珍藏品阶段3的战术档案资料卡预览" width="360"></a>
       <p><code>/nikke 技能 拉普拉斯 7 珍藏品3</code></p>
     </td>
   </tr>
@@ -57,7 +57,7 @@
 https://github.com/guxinghuahuo/astrbot_plugin_nikke
 ```
 
-离线安装可从 [v1.4.5 发布页](https://github.com/guxinghuahuo/astrbot_plugin_nikke/releases/tag/v1.4.5) 下载 `astrbot_plugin_nikke-v1.4.5.zip`，在插件管理页上传。依赖由 AstrBot 安装。
+离线安装可从 [v1.4.6 发布页](https://github.com/guxinghuahuo/astrbot_plugin_nikke/releases/tag/v1.4.6) 下载 `astrbot_plugin_nikke-v1.4.6.zip`，在插件管理页上传。依赖由 AstrBot 安装。
 
 ### 2. 直接查询
 
@@ -76,7 +76,7 @@ https://github.com/guxinghuahuo/astrbot_plugin_nikke
 
 先在 AstrBot 的文转图配置中填写本地 **t2i 服务地址**，再开启插件「基础配置 → 角色与技能图片回复」。
 
-三个技能尽量合并为一张卡片，过长时自动分页；保留技能限制、珍藏品阶段和旧缓存提示，页脚显示作者及项目地址。该开关默认关闭，关闭时发送文字。渲染失败会返回简短提示。
+可在「角色与技能图片渲染（t2i）」中自定义 **图片格式 (`type`)**（默认无损 `png`，可选 `jpeg`）、**JPEG 质量 (`quality`)**、**分辨率等级 (`device_scale`)**（`normal` 1.0x / `high` 1.3x / `ultra` 1.8x，默认 `ultra`）与 **渲染超时 (`timeout`)**，并支持渲染失败自动降级重试。三个技能尽量合并为一张战术资料卡，过长时自动分页；保留技能限制、珍藏品阶段和旧缓存提示，页脚显示作者及项目地址。该开关默认关闭，关闭时发送文字。渲染失败会返回简短提示。
 
 <details>
 <summary><b>还需要订阅资讯？展开配置步骤</b></summary>

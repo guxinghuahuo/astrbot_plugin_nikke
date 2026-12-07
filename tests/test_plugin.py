@@ -585,11 +585,64 @@ def test_character_image_switch_renders_combined_card_with_native_t2i(plugin_cla
             call = renderer.await_args
             assert len(call.args[1]["sections"]) == 3
             assert call.kwargs["return_url"] is False
-            assert call.kwargs["options"]["type"] == "jpeg"
-            assert call.kwargs["options"]["quality"] == 90
+            assert call.kwargs["options"] == {
+                "full_page": True,
+                "type": "png",
+                "quality": None,
+                "scale": "device",
+                "device_scale_factor_level": "ultra",
+                "timeout": 45000,
+            }
             if modern:
                 assert call.kwargs["umo"] == event.unified_msg_origin
             assert event.stopped and not event.call_llm
+        finally:
+            await plugin.terminate()
+
+    asyncio.run(scenario())
+
+
+def test_character_image_custom_t2i_options_and_fallback_retry(plugin_class):
+    async def scenario():
+        plugin = plugin_class(
+            context(),
+            {
+                "base": {"character_image_enabled": True},
+                "t2i": {
+                    "type": "jpeg",
+                    "quality": 92,
+                    "device_scale": "high",
+                    "timeout": 60000,
+                    "fallback_enabled": True,
+                },
+            },
+        )
+        await plugin.initialize()
+        plugin.html_render = AsyncMock(side_effect=[RuntimeError("oom"), "/tmp/fallback.jpg"])
+        try:
+            plugin.characters.query = AsyncMock(
+                return_value=["【小红帽 · 技能1 Lv.10】\n怒目相视\n攻击力10%"]
+            )
+            event = FakeEvent(admin=False)
+            await preflight_dispatch(plugin, event, "nikke 技能 小红帽")
+            assert event.replies == [("image", "/tmp/fallback.jpg")]
+            assert plugin.html_render.await_count == 2
+            first_opts = plugin.html_render.await_args_list[0].kwargs["options"]
+            second_opts = plugin.html_render.await_args_list[1].kwargs["options"]
+            assert first_opts == {
+                "full_page": True,
+                "type": "jpeg",
+                "quality": 92,
+                "scale": "device",
+                "device_scale_factor_level": "high",
+                "timeout": 60000,
+            }
+            assert second_opts == {
+                "full_page": True,
+                "type": "jpeg",
+                "quality": 92,
+                "timeout": 60000,
+            }
         finally:
             await plugin.terminate()
 

@@ -95,9 +95,12 @@ def _parse_name_level(query: str, skills: bool) -> tuple[str, int]:
 
 def clean_text(value: str) -> str:
     # Strip markup only. Angle-bracketed headings such as <在階段1使用：...>
-    # are actual game text and must survive.
+    # are actual game text and must survive. Some upstream skills also store
+    # literal backslash-n sequences instead of actual newlines or <br>.
     value = re.sub(r"</?(?:color|word_group|size|b|i)(?:=[^<>]*)?>", "", value)
     value = re.sub(r"<br\s*/?>", "\n", value, flags=re.I)
+    value = value.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\r\n", "\n")
+    value = re.sub(r"[ \t]{2,}", " ", value)
     return simplified(html.unescape(value)).strip()
 
 
@@ -400,26 +403,56 @@ class CharacterCatalog:
                         + "\n" + state
                         + footer
                     )
-                return pages
-            return [format_profile(data) + footer]
+                return PageList(pages, meta=extract_meta(data))
+            return PageList([format_profile(data) + footer], meta=extract_meta(data))
+
+
+CLASSES = {"Attacker": "火力型", "Supporter": "辅助型", "Defender": "防御型"}
+CORPS = {
+    "ELYSION": "极乐净土",
+    "MISSILIS": "米西利斯",
+    "TETRA": "泰特拉",
+    "PILGRIM": "朝圣者",
+    "ABNORMAL": "反常",
+}
+BURSTS = {
+    "Step1": "Ⅰ",
+    "Step2": "Ⅱ",
+    "Step3": "Ⅲ",
+    "StepFull": "全阶段",
+    "AllStep": "Ⅰ / Ⅱ / Ⅲ",
+}
+
+
+class PageList(list):
+    """A standard list[str] carrying optional character metadata for t2i cards."""
+
+    def __init__(self, iterable=(), *, meta: dict | None = None):
+        super().__init__(iterable)
+        self.meta = dict(meta) if meta else {}
+
+
+def extract_meta(data: dict) -> dict[str, str]:
+    shot = data.get("shot_detail") if isinstance(data.get("shot_detail"), dict) else {}
+    elements = [
+        clean_text(str(item["element_name_localekey"]))
+        for item in data.get("element_details", [])
+        if isinstance(item, dict) and item.get("element_name_localekey")
+    ]
+    raw_corp = data.get("corporation")
+    raw_burst = data.get("use_burst_skill")
+    candidates = {
+        "rare": clean_text(str(data["original_rare"])) if data.get("original_rare") else "",
+        "element": " / ".join(elements),
+        "role_class": CLASSES.get(data.get("class"), ""),
+        "corporation": CORPS.get(raw_corp, clean_text(str(raw_corp)) if raw_corp else ""),
+        "burst": BURSTS.get(raw_burst, clean_text(str(raw_burst)) if raw_burst else ""),
+        "weapon": clean_text(str(shot["name_localkey"])) if shot.get("name_localkey") else "",
+    }
+    return {k: v for k, v in candidates.items() if v and v != "未知"}
 
 
 def format_profile(data: dict) -> str:
-    classes = {"Attacker": "火力型", "Supporter": "辅助型", "Defender": "防御型"}
-    corps = {
-        "ELYSION": "极乐净土",
-        "MISSILIS": "米西利斯",
-        "TETRA": "泰特拉",
-        "PILGRIM": "朝圣者",
-        "ABNORMAL": "反常",
-    }
-    bursts = {
-        "Step1": "Ⅰ",
-        "Step2": "Ⅱ",
-        "Step3": "Ⅲ",
-        "StepFull": "全阶段",
-        "AllStep": "Ⅰ / Ⅱ / Ⅲ",
-    }
     shot = data.get("shot_detail", {})
     element = (
         " / ".join(
@@ -429,13 +462,13 @@ def format_profile(data: dict) -> str:
         )
         or "未知"
     )
-    burst = bursts.get(data.get("use_burst_skill"), data.get("use_burst_skill", "未知"))
+    burst = BURSTS.get(data.get("use_burst_skill"), data.get("use_burst_skill", "未知"))
     name = clean_text(data["name_localkey"])
-    corporation = corps.get(data.get("corporation"), data.get("corporation", "未知"))
+    corporation = CORPS.get(data.get("corporation"), data.get("corporation", "未知"))
     lines = [
         f"【{name} · 国际服角色资料】",
         f"{data.get('original_rare', '未知')} · {clean_text(element)} · "
-        + classes.get(data.get("class"), "未知"),
+        + CLASSES.get(data.get("class"), "未知"),
         f"企业：{corporation} · 爆裂阶段：{burst}",
     ]
     for label, field in (

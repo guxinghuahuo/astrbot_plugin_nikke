@@ -8,6 +8,13 @@
     "official_image_proxy": "",
     "international_direct": true
   },
+  "t2i": {
+    "type": "png",
+    "quality": 95,
+    "device_scale": "ultra",
+    "timeout": 45000,
+    "fallback_enabled": true
+  },
   "ai_filter": {
     "ai_filter_enabled": false,
     "ai_filter_provider_id": "",

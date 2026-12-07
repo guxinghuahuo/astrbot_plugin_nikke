@@ -200,6 +200,7 @@ def test_layout_section_order_and_preserves_field_widgets():
     schema = json.loads(Path("_conf_schema.json").read_text(encoding="utf-8"))
     assert [k for k, v in schema.items() if not v.get("invisible")] == [
         "base",
+        "t2i",
         "subscriptions",
         "translation",
         "image_fallback",
@@ -279,7 +280,65 @@ def test_grouped_settings_win_over_hidden_legacy_defaults():
     assert not migrate_layout(cfg)
 
 
-@pytest.mark.parametrize("section", ["base", "ai_filter", "chat_tools"])
+@pytest.mark.parametrize("section", ["base", "t2i", "ai_filter", "chat_tools"])
 def test_invalid_group_shape(section):
     with pytest.raises(ValueError):
         Settings.from_dict({section: "bad"})
+
+
+def test_t2i_settings_defaults_options_and_validation():
+    schema = json.loads(Path("_conf_schema.json").read_text(encoding="utf-8"))
+    defaults = Settings.from_dict(schema_load(schema, {})).t2i
+    assert defaults.image_type == "png"
+    assert defaults.quality == 95
+    assert defaults.device_scale == "ultra"
+    assert defaults.timeout == 45000
+    assert defaults.fallback_enabled is True
+    assert defaults.render_options == {
+        "full_page": True,
+        "type": "png",
+        "quality": None,
+        "scale": "device",
+        "device_scale_factor_level": "ultra",
+        "timeout": 45000,
+    }
+    assert defaults.fallback_options == {
+        "full_page": True,
+        "type": "jpeg",
+        "quality": 95,
+        "timeout": 45000,
+    }
+    custom = Settings.from_dict(
+        {
+            "t2i": {
+                "type": "jpeg",
+                "quality": 88,
+                "device_scale": "high",
+                "timeout": 60000,
+                "fallback_enabled": False,
+            }
+        }
+    ).t2i
+    assert custom.render_options["type"] == "jpeg"
+    assert custom.render_options["quality"] == 88
+    assert custom.render_options["device_scale_factor_level"] == "high"
+    assert custom.render_options["timeout"] == 60000
+    assert custom.wait_seconds == 70.0
+    assert custom.fallback_options is None
+    minimal_jpeg = Settings.from_dict({"t2i": {"type": "jpeg", "device_scale": "normal"}}).t2i
+    assert minimal_jpeg.fallback_options is None
+    for bad in (
+        {"type": "webp"},
+        {"type": 123},
+        {"quality": 0},
+        {"quality": 101},
+        {"quality": True},
+        {"quality": 90.5},
+        {"device_scale": "4k"},
+        {"timeout": 4999},
+        {"timeout": 180001},
+        {"timeout": False},
+        {"fallback_enabled": "true"},
+    ):
+        with pytest.raises(ValueError):
+            Settings.from_dict({"t2i": bad})

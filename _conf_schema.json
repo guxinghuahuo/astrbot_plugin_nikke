@@ -8,7 +8,7 @@
         "type": "bool",
         "description": "角色与技能图片回复",
         "default": false,
-        "hint": "开启后将角色资料和技能合并渲染为图片，过长时自动分页。基地等级和红球查询固定使用文字。使用 AstrBot 已配置的文转图（t2i）服务，请先在 AstrBot 全局配置中填写本地 t2i 地址。关闭时发送文字；渲染失败时提示检查服务，不自动刷屏发送长文字。"
+        "hint": "开启后将角色资料和技能合并渲染为图片，过长时自动分页。基地等级和红球查询固定使用文字。使用 AstrBot 已配置的文转图（t2i）服务，请先在 AstrBot 全局配置中填写本地 t2i 地址；图片格式、JPEG 质量、分辨率等级和超时可在下方「角色与技能图片渲染（t2i）」中调节。关闭时发送文字；渲染失败时提示检查服务，不自动刷屏发送长文字。"
       },
       "enabled": {
         "type": "bool",
@@ -79,6 +79,63 @@
         "description": "国际服代理回退",
         "default": false,
         "hint": "开启并填写上方代理后，国际服官方动态和活动日历会先直连。连接失败或超时且未收到 HTTP 响应时，使用该代理重试一次。"
+      }
+    }
+  },
+  "t2i": {
+    "type": "object",
+    "description": "角色与技能图片渲染（t2i）",
+    "default": {},
+    "hint": "调节「基础配置 → 角色与技能图片回复」开启后的输出画质、分辨率与超时。参数传递给 AstrBot 全局配置的文转图（t2i）服务。",
+    "items": {
+      "type": {
+        "type": "string",
+        "description": "图片格式 (type)",
+        "default": "png",
+        "options": [
+          "png",
+          "jpeg"
+        ],
+        "hint": "png 为无损格式，文字与战术徽章边缘最清晰；jpeg 文件体积更小，可通过下方「JPEG 质量」控制压缩率。"
+      },
+      "quality": {
+        "type": "int",
+        "description": "JPEG 质量 (quality)",
+        "default": 95,
+        "slider": {
+          "min": 1,
+          "max": 100,
+          "step": 1
+        },
+        "hint": "仅当图片格式为 jpeg 时生效（1～100）。数值越高画质越清晰、噪点越少；图片格式为 png 时自动忽略。"
+      },
+      "device_scale": {
+        "type": "string",
+        "description": "分辨率等级 (device_scale)",
+        "default": "ultra",
+        "options": [
+          "normal",
+          "high",
+          "ultra"
+        ],
+        "hint": "控制无头浏览器渲染像素比（DPR）：normal（1.0x 标准）、high（1.3x 高清）、ultra（1.8x 超清，推荐）。若低配设备出现超时或内存不足可调低。"
+      },
+      "timeout": {
+        "type": "int",
+        "description": "渲染超时（毫秒） (timeout)",
+        "default": 45000,
+        "slider": {
+          "min": 5000,
+          "max": 180000,
+          "step": 1000
+        },
+        "hint": "单张卡片渲染的最长等待时间（5000～180000 毫秒，默认 45000 毫秒即 45 秒）。服务器性能较弱时可适当调大。"
+      },
+      "fallback_enabled": {
+        "type": "bool",
+        "description": "渲染失败自动降级重试",
+        "default": true,
+        "hint": "开启后，若高分辨率或 PNG 渲染超时、失败（或旧版 t2i 服务不支持高清参数），自动以兼容 JPEG 标准分辨率重试一次。"
       }
     }
   },

@@ -10,7 +10,7 @@ from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.agent.tool import ToolSet
 
-from .nikke.character_cards import CARD_OPTIONS, TEMPLATE, build_cards
+from .nikke.character_cards import TEMPLATE, build_cards
 from .nikke.characters import QUERY_EXTRA, SKILL_TOOL_NAME, CharacterCatalog, CharacterError
 from .nikke.chat import TOOL_NAME, build_context, query_window
 from .nikke.classifier import ContentFilter
@@ -102,7 +102,7 @@ class NikkePlugin(Star):
             self.service = None
             raise
         logger.info(
-            "[NIKKE] 插件 v1.4.5 已加载，自动推送=%s，检查间隔=%s±%s 秒",
+            "[NIKKE] 插件 v1.4.6 已加载，自动推送=%s，检查间隔=%s±%s 秒",
             settings.enabled,
             settings.interval,
             settings.jitter,
@@ -194,23 +194,55 @@ class NikkePlugin(Star):
         await event.send(event.plain_result(text))
         logger.info("[NIKKE] 命令回复成功：会话=%s", event.unified_msg_origin)
 
+    async def _render_card(
+        self,
+        card: dict,
+        base_kwargs: dict,
+        primary_options: dict,
+        fallback_options: dict | None,
+        wait_seconds: float,
+    ) -> str:
+        try:
+            path = await asyncio.wait_for(
+                self.html_render(TEMPLATE, card, options=dict(primary_options), **base_kwargs),
+                wait_seconds,
+            )
+            if not isinstance(path, str) or not path:
+                raise ValueError("文转图未返回图片")
+            return path
+        except Exception as exc:
+            if fallback_options is None:
+                raise
+            logger.warning("[NIKKE] t2i 首轮渲染失败（%s），正在降级重试", type(exc).__name__)
+        path = await asyncio.wait_for(
+            self.html_render(TEMPLATE, card, options=dict(fallback_options), **base_kwargs),
+            wait_seconds,
+        )
+        if not isinstance(path, str) or not path:
+            raise ValueError("文转图未返回图片")
+        return path
+
     async def _reply_character(self, event: AstrMessageEvent, pages: list[str], *, subtitle=None):
         if not self.service.settings.character_image_enabled:
             for page in pages:
                 await self._reply(event, page)
             return
+        t2i = self.service.settings.t2i
         try:
             cards = build_cards(pages, **({"subtitle": subtitle} if subtitle else {}))
-            kwargs = {"return_url": False, "options": CARD_OPTIONS}
+            base_kwargs = {"return_url": False}
             # AstrBot 4.10.4 uses the global renderer. Newer releases can also
             # resolve the t2i endpoint from a session's bound configuration.
             if "umo" in inspect.signature(self.html_render).parameters:
-                kwargs["umo"] = event.unified_msg_origin
+                base_kwargs["umo"] = event.unified_msg_origin
+            primary_options = t2i.render_options
+            fallback_options = t2i.fallback_options
+            wait_seconds = t2i.wait_seconds
             images = []
             for card in cards:
-                path = await asyncio.wait_for(self.html_render(TEMPLATE, card, **kwargs), 45)
-                if not isinstance(path, str) or not path:
-                    raise ValueError("文转图未返回图片")
+                path = await self._render_card(
+                    card, base_kwargs, primary_options, fallback_options, wait_seconds
+                )
                 images.append(path)
         except Exception as exc:
             logger.warning("[NIKKE] 查询资料图片渲染失败：%s", type(exc).__name__)

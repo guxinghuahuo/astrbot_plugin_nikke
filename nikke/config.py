@@ -377,6 +377,82 @@ class TranslationSettings:
 
 
 @dataclass(frozen=True)
+class T2ISettings:
+    image_type: str = "png"
+    quality: int = 95
+    device_scale: str = "ultra"
+    timeout: int = 45000
+    fallback_enabled: bool = True
+
+    @property
+    def render_options(self) -> dict:
+        options = {
+            "full_page": True,
+            "type": self.image_type,
+            "quality": self.quality if self.image_type == "jpeg" else None,
+            "timeout": self.timeout,
+        }
+        if self.device_scale != "normal":
+            options["scale"] = "device"
+            options["device_scale_factor_level"] = self.device_scale
+        return options
+
+    @property
+    def fallback_options(self) -> dict | None:
+        if not self.fallback_enabled:
+            return None
+        if self.image_type == "jpeg" and self.device_scale == "normal":
+            return None
+        return {
+            "full_page": True,
+            "type": "jpeg",
+            "quality": self.quality,
+            "timeout": self.timeout,
+        }
+
+    @property
+    def wait_seconds(self) -> float:
+        return max(15.0, self.timeout / 1000 + 10.0)
+
+    @classmethod
+    def from_dict(cls, section) -> "T2ISettings":
+        if not isinstance(section, dict):
+            raise ValueError("角色与技能图片渲染配置必须是配置对象")
+        raw_type = section.get("type", "png")
+        if not isinstance(raw_type, str) or raw_type.strip().lower() not in ("png", "jpeg"):
+            raise ValueError("t2i 图片格式须为 png 或 jpeg")
+        image_type = raw_type.strip().lower()
+        numbers = []
+        for key, label, default, lower, upper in (
+            ("quality", "t2i JPEG 质量", 95, 1, 100),
+            ("timeout", "t2i 渲染超时", 45000, 5000, 180000),
+        ):
+            raw = section.get(key, default)
+            try:
+                number = int(raw)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{label}须为 {lower} 至 {upper} 的整数") from exc
+            if (
+                isinstance(raw, bool)
+                or str(number) != str(raw).strip()
+                or not lower <= number <= upper
+            ):
+                raise ValueError(f"{label}须为 {lower} 至 {upper} 的整数")
+            numbers.append(number)
+        raw_scale = section.get("device_scale", "ultra")
+        if (
+            not isinstance(raw_scale, str)
+            or raw_scale.strip().lower() not in ("normal", "high", "ultra")
+        ):
+            raise ValueError("t2i 分辨率等级须为 normal、high 或 ultra")
+        device_scale = raw_scale.strip().lower()
+        fallback = section.get("fallback_enabled", True)
+        if type(fallback) is not bool:
+            raise ValueError("t2i 渲染失败自动降级重试必须为开关")
+        return cls(image_type, numbers[0], device_scale, numbers[1], fallback)
+
+
+@dataclass(frozen=True)
 class Settings:
     enabled: bool
     interval: int
@@ -417,6 +493,7 @@ class Settings:
     international_criteria: str = INTERNATIONAL_CRITERIA_JSON
     international_proxy_fallback: bool = False
     group_forward_enabled: bool = False
+    t2i: T2ISettings = field(default_factory=T2ISettings)
 
     @property
     def official_api_proxy(self) -> str:
@@ -710,6 +787,7 @@ class Settings:
             *international_values,
             international_proxy_fallback=international_proxy_fallback,
             group_forward_enabled=group_forward_enabled,
+            t2i=T2ISettings.from_dict(config.get("t2i", {})),
         )
 
 
