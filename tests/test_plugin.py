@@ -618,7 +618,12 @@ def test_character_image_custom_t2i_options_and_fallback_retry(plugin_class):
             },
         )
         await plugin.initialize()
-        plugin.html_render = AsyncMock(side_effect=[RuntimeError("oom"), "/tmp/fallback.jpg"])
+        renderer = AsyncMock(side_effect=[RuntimeError("oom"), "/tmp/fallback.jpg"])
+
+        async def legacy(tmpl, data, return_url=True, options=None):
+            return await renderer(tmpl, data, return_url=return_url, options=options)
+
+        plugin.html_render = legacy
         try:
             plugin.characters.query = AsyncMock(
                 return_value=["【小红帽 · 技能1 Lv.10】\n怒目相视\n攻击力10%"]
@@ -626,9 +631,9 @@ def test_character_image_custom_t2i_options_and_fallback_retry(plugin_class):
             event = FakeEvent(admin=False)
             await preflight_dispatch(plugin, event, "nikke 技能 小红帽")
             assert event.replies == [("image", "/tmp/fallback.jpg")]
-            assert plugin.html_render.await_count == 2
-            first_opts = plugin.html_render.await_args_list[0].kwargs["options"]
-            second_opts = plugin.html_render.await_args_list[1].kwargs["options"]
+            assert renderer.await_count == 2
+            first_opts = renderer.await_args_list[0].kwargs["options"]
+            second_opts = renderer.await_args_list[1].kwargs["options"]
             assert first_opts == {
                 "full_page": True,
                 "type": "jpeg",
@@ -654,7 +659,12 @@ def test_character_render_failure_does_not_dump_long_text(plugin_class, failure)
     async def scenario():
         plugin = plugin_class(context(), {"base": {"character_image_enabled": True}})
         await plugin.initialize()
-        plugin.html_render = AsyncMock(side_effect=failure, return_value="")
+        renderer = AsyncMock(side_effect=failure, return_value="")
+
+        async def legacy(tmpl, data, return_url=True, options=None):
+            return await renderer(tmpl, data, return_url=return_url, options=options)
+
+        plugin.html_render = legacy
         try:
             plugin.characters.query = AsyncMock(
                 return_value=["【小红帽 · 资料】\n" + "攻击力" * 200]
@@ -662,6 +672,7 @@ def test_character_render_failure_does_not_dump_long_text(plugin_class, failure)
             event = FakeEvent(admin=False)
             await preflight_dispatch(plugin, event, "nikke 角色 小红帽")
             assert len(event.replies) == 1 and "t2i" in event.replies[0]
+            assert renderer.await_count == 2
             assert "攻击力" not in event.replies[0]
             assert event.stopped and not event.call_llm
         finally:
