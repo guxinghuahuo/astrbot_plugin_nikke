@@ -17,6 +17,7 @@ from .nikke.classifier import ContentFilter
 from .nikke.command_correction import CORRECTED_COMMAND, CommandPreflight
 from .nikke.config import Settings, migrate_layout, resolve_targets
 from .nikke.feed import FeedError, RSSClient
+from .nikke.forward import OneBotForward
 from .nikke.image_fallback import ImageMatcher
 from .nikke.outpost import OutpostError
 from .nikke.outpost import query as query_outpost
@@ -91,6 +92,7 @@ class NikkePlugin(Star):
             classifier=content_filter.assess,
             image_matcher=image_matcher.match,
             translator=translator.render,
+            forward_factory=self._open_forward,
         )
         try:
             await self.service.start()
@@ -100,7 +102,7 @@ class NikkePlugin(Star):
             self.service = None
             raise
         logger.info(
-            "[NIKKE] 插件 v1.4.4 已加载，自动推送=%s，检查间隔=%s±%s 秒",
+            "[NIKKE] 插件 v1.4.5 已加载，自动推送=%s，检查间隔=%s±%s 秒",
             settings.enabled,
             settings.interval,
             settings.jitter,
@@ -151,7 +153,7 @@ class NikkePlugin(Star):
             raise
         logger.info("[NIKKE] 发送成功：目标=%s，平台调用已返回", target)
 
-    async def _send_chain(self, target: str, text: str, images: list[bytes]):
+    def _platform_for(self, target: str):
         platform_id = target.split(":", 1)[0]
         platform = next(
             (p for p in self.context.platform_manager.get_insts() if p.meta().id == platform_id),
@@ -159,6 +161,13 @@ class NikkePlugin(Star):
         )
         if platform is None or platform.meta().name != "aiocqhttp":
             raise RuntimeError("目标不是已连接的 OneBot 平台")
+        return platform
+
+    async def _open_forward(self, target: str):
+        return await OneBotForward.open(self._platform_for(target), target, SEND_TIMEOUT)
+
+    async def _send_chain(self, target: str, text: str, images: list[bytes]):
+        self._platform_for(target)
         if text:
             found = await asyncio.wait_for(
                 self.context.send_message(target, MessageChain([Plain(text)])),

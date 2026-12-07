@@ -6,7 +6,7 @@
 
 **把妮姬资讯、角色技能与珍藏品查询，带进你的群聊。**
 
-[![Version](https://img.shields.io/badge/版本-v1.4.4-17675f?style=for-the-badge)](https://github.com/guxinghuahuo/astrbot_plugin_nikke/releases/tag/v1.4.4)
+[![Version](https://img.shields.io/badge/版本-v1.4.5-17675f?style=for-the-badge)](https://github.com/guxinghuahuo/astrbot_plugin_nikke/releases/tag/v1.4.5)
 [![AstrBot](https://img.shields.io/badge/AstrBot-%3E%3D4.10.4-182e48?style=for-the-badge)](https://github.com/AstrBotDevs/AstrBot)
 [![OneBot](https://img.shields.io/badge/OneBot-v11-52b7a5?style=for-the-badge)](#环境与配置)
 [![License](https://img.shields.io/badge/License-MIT-758394?style=for-the-badge)](LICENSE)
@@ -42,7 +42,7 @@
 | 珍藏品 | 按1–3阶段查询强化技能，区分已强化和仍为基础版本的技能 |
 | 基地与红球 | 按基地等级或普通、困难通关进度，查询每小时资源产出 |
 | 官方资讯 | 订阅 bilibili 国服及 BlaBlaLink 繁中、英、日、韩国际服动态 |
-| 群聊图文 | 发送正文、原链接、逐张原图和视频封面，支持去重、重试及图片续传 |
+| 群聊图文 | 发送正文、原链接、原图和视频封面；可选 QQ 合并转发防刷屏，支持去重和重试 |
 | 翻译与筛选 | 可选国际服翻译、bilibili 抽奖筛选、国际服线下活动过滤及统一判断模型 |
 | 活动提醒 | 活动截止倒计时、分档提醒和夜间汇总 |
 | 模型工具 | 让聊天模型按需查询角色技能、珍藏品及本群官方资讯存档 |
@@ -57,7 +57,7 @@
 https://github.com/guxinghuahuo/astrbot_plugin_nikke
 ```
 
-离线安装可从 [v1.4.4 发布页](https://github.com/guxinghuahuo/astrbot_plugin_nikke/releases/tag/v1.4.4) 下载 `astrbot_plugin_nikke-v1.4.4.zip`，在插件管理页上传。依赖由 AstrBot 安装。
+离线安装可从 [v1.4.5 发布页](https://github.com/guxinghuahuo/astrbot_plugin_nikke/releases/tag/v1.4.5) 下载 `astrbot_plugin_nikke-v1.4.5.zip`，在插件管理页上传。依赖由 AstrBot 安装。
 
 ### 2. 直接查询
 
@@ -86,6 +86,7 @@ https://github.com/guxinghuahuo/astrbot_plugin_nikke
 3. 在「订阅及目标群」选择来源和语言，填写目标 QQ 群号。连接多个 OneBot 账号时，还需指定 QQ 平台 ID。
 4. 管理员执行 `/nikke 检查 订阅名称` 确认读取正常，再在目标群执行 `/nikke 最新 订阅名称` 预览图文。
 5. 开启自动推送。首次成功获取只建立基线，后续新动态才会自动发送。
+6. 可在「基础配置 → 动态合并转发（防刷屏）」开启每条动态一张 QQ 转发卡片。机器人先把图文发送给自己的 QQ，再按实际消息 ID 合并转发。默认关闭，需 OneBot 支持相关接口。
 
 也可由管理员在目标群或私聊中执行 `/nikke 订阅`，查看已配置的来源，再指定名称订阅。退订使用 `/nikke 退订 订阅名称`，修改会持久保存并即时生效。
 

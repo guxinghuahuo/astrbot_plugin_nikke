@@ -1602,3 +1602,52 @@ def test_skill_tool_handles_catalog_errors_and_preserves_cancellation(plugin_cla
             await plugin.terminate()
 
     asyncio.run(scenario())
+
+def test_group_forward_uses_target_platform_account_and_real_ids(plugin_class):
+    async def scenario():
+        ctx = context()
+        first = types.SimpleNamespace(
+            meta=lambda: types.SimpleNamespace(id="qq", name="aiocqhttp"),
+            get_client=lambda: types.SimpleNamespace(call_action=AsyncMock()),
+        )
+        calls = []
+
+        async def action(name, **kwargs):
+            calls.append((name, kwargs))
+            if name == "get_login_info":
+                return {"user_id": 87654}
+            if name == "send_private_msg":
+                assert kwargs["user_id"] == 87654
+                return {"message_id": -123}
+            assert name == "send_group_forward_msg"
+            return {"message_id": 456}
+
+        second = types.SimpleNamespace(
+            meta=lambda: types.SimpleNamespace(id="qq2", name="aiocqhttp"),
+            get_client=lambda: types.SimpleNamespace(call_action=action),
+        )
+        ctx.platform_manager.get_insts = lambda: [first, second]
+        plugin = plugin_class(ctx, {"base": {"group_forward_enabled": True}})
+        await plugin.initialize()
+        try:
+            assert plugin.service.settings.group_forward_enabled
+            session = await plugin.service.forward_factory("qq2:GroupMessage:78_123")
+            mid = await session.stage("公告", [])
+            await session.publish([mid])
+            assert calls == [
+                ("get_login_info", {}),
+                ("send_private_msg", {
+                    "user_id": 87654, "message": [{"type": "text", "data": {"text": "公告"}}]
+                }),
+                ("send_group_forward_msg", {
+                    "group_id": 123, "messages": [{"type": "node", "data": {"id": "-123"}}]
+                }),
+            ]
+            assert "动态合并转发：开启" in await plugin.service.status()
+            ctx.send_message.assert_not_awaited()
+            with pytest.raises(RuntimeError, match="OneBot"):
+                await plugin.service.forward_factory("missing:GroupMessage:123")
+        finally:
+            await plugin.terminate()
+
+    asyncio.run(scenario())

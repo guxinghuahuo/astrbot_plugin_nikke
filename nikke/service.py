@@ -12,6 +12,7 @@ from .calendar_service import CalendarService
 from .classifier import Decision
 from .config import Settings, Subscription
 from .feed import Entry, FeedError, RSSClient
+from .forward import DEFERRED, PUBLISHED, ForwardBatch, logical_parts, use_forward
 from .image_fallback import ImageFallbackService, original_image_pages
 from .presentation import display_entry
 from .store import Store
@@ -76,12 +77,14 @@ class Service:
         classifier: Callable[[Subscription, Entry], Awaitable[Decision]] | None = None,
         image_matcher=None,
         translator=None,
+        forward_factory=None,
     ):
         self.settings, self.store, self.client = settings, store, client
         self.sender, self.logger, self.clock = sender, logger, clock
         self.random_uniform = random_uniform
         self.classifier = classifier
         self.translator = translator
+        self.forward_factory = forward_factory
         self.tasks: list[asyncio.Task] = []
         self.locks = {s.key: asyncio.Lock() for s in settings.subscriptions}
         self.preview_at: dict[str, float] = {}
@@ -108,6 +111,7 @@ class Service:
             logger,
             image_matcher,
             clock,
+            forward_session=self._forward_supplement,
         )
 
     async def start(self):
@@ -196,6 +200,20 @@ class Service:
             finally:
                 self.send_at[target] = self.clock() + 3
         return True
+
+    @asynccontextmanager
+    async def _forward_supplement(self, target):
+        lock = self.target_lock(target)
+        if lock.locked() or self.send_at.get(target, 0) > self.clock():
+            yield None
+            return
+        async with lock:
+            try:
+                if self.forward_factory is None:
+                    raise RuntimeError("OneBot 合并转发未初始化")
+                yield await self.forward_factory(target)
+            finally:
+                self.send_at[target] = self.clock() + 3
 
     async def close(self):
         for task in self.tasks:
@@ -287,15 +305,16 @@ class Service:
         sent_parts: set[str] | None = None,
     ):
         translated = None
+        already_prepared = logical_parts(sent_parts or ())
         if (
             self.settings.translation.enabled
             and subscription.source == "blablalink"
             and subscription.language != "zh-TW"
-            and "text" not in (sent_parts or ())
+            and "text" not in already_prepared
             and self.translator is None
         ):
             raise FeedError("翻译器未初始化，动态保留待重试")
-        if self.translator is not None and "text" not in (sent_parts or ()):
+        if self.translator is not None and "text" not in already_prepared:
             translated = await self.translator(subscription, entry, target)
         async with self.target_lock(target):
             if queue_id is not None:
@@ -317,7 +336,16 @@ class Service:
     async def _send_entry(
         self, subscription, entry, target, *, queue_id=None, sent_parts=None, translated=None
     ):
-        parts = set() if sent_parts is None else set(sent_parts)
+        raw_parts = set(sent_parts or ())
+        parts = logical_parts(raw_parts)
+        batch = None
+
+        async def persist(part):
+            if queue_id is not None:
+                await asyncio.to_thread(self.store.part_sent, queue_id, part)
+
+        if use_forward(self.settings.group_forward_enabled, target, raw_parts):
+            batch = ForwardBatch(raw_parts, persist, self.forward_factory, target)
         media_entry = entry
         snapshots = [part for part in parts if part.startswith("translation_media:")]
         if translated:
@@ -329,10 +357,42 @@ class Service:
             if selected != images and queue_id is not None:
                 await asyncio.to_thread(self.store.set_translation_media, queue_id, selected)
 
-        async def mark(part):
-            if queue_id is not None:
-                await asyncio.to_thread(self.store.part_sent, queue_id, part)
+        async def send_part(part, text, images):
+            if batch:
+                await batch.stage(part, text, images)
+            else:
+                await asyncio.wait_for(self.sender(target, text, images), timeout=SEND_TIMEOUT + 5)
+                await persist(part)
             parts.add(part)
+
+        async def publish():
+            if batch:
+                await batch.publish()
+                self.logger.info(
+                    "[NIKKE] 动态合并转发完成：订阅=%s，动态=%s，目标=%s",
+                    subscription.name, entry.id, target,
+                )
+
+        async def defer():
+            if batch:
+                if DEFERRED not in raw_parts:
+                    await batch.mark(DEFERRED)
+                await publish()
+            await asyncio.to_thread(
+                self.store.defer_images, subscription, media_entry, target, self.clock(), queue_id
+            )
+            self.logger.info(
+                "[NIKKE] 原图全部下载失败，进入独立配图回退队列："
+                "订阅=%s，动态=%s，目标=%s，间隔=%d 分钟",
+                subscription.name, entry.id, target, self.settings.image_fallback.retry_minutes,
+            )
+            return False
+
+        # Once the publish acknowledgement is persisted, retry only the remaining DB work.
+        if batch and DEFERRED in raw_parts:
+            return await defer()
+        if batch and PUBLISHED in raw_parts:
+            return
 
         if "text" not in parts:
             if queue_id is not None and (translated or snapshots):
@@ -344,12 +404,13 @@ class Service:
             text = message_text(subscription, translated.entry if translated else entry)
             if self.settings.send_images and len(media_entry.images) > 9:
                 text += "\n仅附前 9 张图片，其余图片请打开原链接查看。"
-            await asyncio.wait_for(self.sender(target, text, []), timeout=SEND_TIMEOUT + 5)
-            await mark("text")
+            await send_part("text", text, [])
             self.logger.info(
-                "[NIKKE] 文字已发送：订阅=%s，动态=%s，目标=%s", subscription.name, entry.id, target
+                "[NIKKE] 文字%s：订阅=%s，动态=%s，目标=%s",
+                "已暂存" if batch else "已发送", subscription.name, entry.id, target,
             )
         if not self.settings.send_images:
+            await publish()
             return
         fallback_enabled = (
             self.settings.image_fallback.enabled and subscription.source == "blablalink"
@@ -358,8 +419,7 @@ class Service:
             for index, page in enumerate(original_image_pages(entry)):
                 token = "original_links:" + str(index)
                 if token not in parts:
-                    await asyncio.wait_for(self.sender(target, page, []), timeout=SEND_TIMEOUT + 5)
-                    await mark(token)
+                    await send_part(token, page, [])
         failures = 0
         download_failures = 0
         for index, url in enumerate(media_entry.images[:9], 1):
@@ -371,10 +431,14 @@ class Service:
             try:
                 data = await self.client.image(url)
                 stage = "upload"
-                await asyncio.wait_for(self.sender(target, "", [data]), timeout=SEND_TIMEOUT + 5)
-                await mark(part)
+                # Keep real self-chat message order. After a gap, only probe downloads
+                # to determine whether every image is unavailable for fallback.
+                if batch and failures:
+                    continue
+                await send_part(part, "", [data])
                 self.logger.info(
-                    "[NIKKE] 原图已发送：订阅=%s，动态=%s，目标=%s，序号=%d/%d，字节=%d",
+                    "[NIKKE] 原图%s：订阅=%s，动态=%s，目标=%s，序号=%d/%d，字节=%d",
+                    "已暂存" if batch else "已发送",
                     subscription.name,
                     entry.id,
                     target,
@@ -400,27 +464,12 @@ class Service:
                 and download_failures == min(9, len(media_entry.images))
                 and not any(part.startswith("image:") for part in parts)
             ):
-                await asyncio.to_thread(
-                    self.store.defer_images,
-                    subscription,
-                    media_entry,
-                    target,
-                    self.clock(),
-                    queue_id,
-                )
-                self.logger.info(
-                    "[NIKKE] 原图全部下载失败，进入独立配图回退队列："
-                    "订阅=%s，动态=%s，目标=%s，间隔=%d 分钟",
-                    subscription.name,
-                    entry.id,
-                    target,
-                    self.settings.image_fallback.retry_minutes,
-                )
-                return False
+                return await defer()
             next_step = (
                 "自动推送将保留并重试未完成部分" if queue_id is not None else "请查看日志或重新预览"
             )
             raise FeedError(f"{failures} 张原图未发送成功，{next_step}")
+        await publish()
 
     async def assess(self, subscription: Subscription, entry: Entry) -> Decision:
         if not self.settings.ai_filter_enabled:
@@ -538,6 +587,7 @@ class Service:
             proxy_fallback = "开启" if self.settings.official_api_proxy else "开启，待配置代理"
         lines = [
             "NIKKE 自动推送：" + ("开启" if self.settings.enabled else "关闭"),
+            "动态合并转发：" + ("开启" if self.settings.group_forward_enabled else "关闭"),
             "国际服图片代理："
             + ("已配置" if self.settings.official_image_proxy else "未配置（直连）"),
             "国际服代理回退：" + proxy_fallback,

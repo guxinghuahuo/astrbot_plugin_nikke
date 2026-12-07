@@ -28,6 +28,7 @@ GROUP_FIELDS = {
         "poll_interval_seconds",
         "poll_jitter_seconds",
         "send_images",
+        "group_forward_enabled",
         "official_image_proxy",
         "international_proxy_fallback",
         "qq_platform_id",
@@ -415,6 +416,7 @@ class Settings:
     international_instructions: str = ONLINE_POLICY
     international_criteria: str = INTERNATIONAL_CRITERIA_JSON
     international_proxy_fallback: bool = False
+    group_forward_enabled: bool = False
 
     @property
     def official_api_proxy(self) -> str:
@@ -486,6 +488,9 @@ class Settings:
         international_direct = config.get("international_direct", True)
         if type(international_direct) is not bool:
             raise ValueError("国际服直连官方接口必须为开关")
+        group_forward_enabled = config.get("group_forward_enabled", False)
+        if type(group_forward_enabled) is not bool:
+            raise ValueError("动态合并转发必须为开关")
         international_proxy_fallback = config.get("international_proxy_fallback", False)
         if type(international_proxy_fallback) is not bool:
             raise ValueError("国际服代理回退必须为开关")
@@ -704,6 +709,7 @@ class Settings:
             protocol,
             *international_values,
             international_proxy_fallback=international_proxy_fallback,
+            group_forward_enabled=group_forward_enabled,
         )
 
 

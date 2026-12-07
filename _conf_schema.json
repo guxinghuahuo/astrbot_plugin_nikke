@@ -55,6 +55,12 @@
         "default": true,
         "hint": "先发送文字，再逐张下载和发送原图；单张上限 64 MiB，不压缩。自动推送图片失败时保留未完成任务重试。"
       },
+      "group_forward_enabled": {
+        "type": "bool",
+        "description": "动态合并转发（防刷屏）",
+        "default": false,
+        "hint": "开启后，官方动态的正文、链接和图片先发给机器人自己的 QQ，再以真实消息 ID 合并转发到目标群，每条动态一张转发卡片。国际服补图也合并转发；私聊和活动提醒仍用原方式。需要 OneBot 支持给自己发消息及 send_group_forward_msg；失败保留重试，不自动逐条群发。"
+      },
       "qq_platform_id": {
         "type": "string",
         "description": "QQ 平台 ID（多账号时填写）",

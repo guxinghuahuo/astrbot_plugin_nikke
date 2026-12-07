@@ -40,6 +40,7 @@ FILES = [
     "nikke/network.py",
     "nikke/presentation.py",
     "nikke/service.py",
+    "nikke/forward.py",
     "nikke/image_fallback.py",
     "nikke/image_fallback_store.py",
     "nikke/calendar.py",
