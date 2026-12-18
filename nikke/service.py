@@ -12,7 +12,15 @@ from .calendar_service import CalendarService
 from .classifier import Decision
 from .config import Settings, Subscription
 from .feed import Entry, FeedError, RSSClient
-from .forward import DEFERRED, PUBLISHED, ForwardBatch, logical_parts, use_forward
+from .forward import (
+    DEFERRED,
+    PUBLISHED,
+    ForwardBacklog,
+    ForwardBatch,
+    can_bundle,
+    logical_parts,
+    use_forward,
+)
 from .image_fallback import ImageFallbackService, original_image_pages
 from .presentation import display_entry
 from .store import Store
@@ -303,6 +311,7 @@ class Service:
         *,
         queue_id: int | None = None,
         sent_parts: set[str] | None = None,
+        backlog=None,
     ):
         translated = None
         already_prepared = logical_parts(sent_parts or ())
@@ -316,6 +325,12 @@ class Service:
             raise FeedError("翻译器未初始化，动态保留待重试")
         if self.translator is not None and "text" not in already_prepared:
             translated = await self.translator(subscription, entry, target)
+        if backlog is not None:
+            # The caller holds the group lock for the complete card.
+            return await self._send_entry(
+                subscription, entry, target, queue_id=queue_id, sent_parts=sent_parts,
+                translated=translated, backlog=backlog,
+            )
         async with self.target_lock(target):
             if queue_id is not None:
                 delay = self.send_at.get(target, 0) - self.clock()
@@ -334,7 +349,8 @@ class Service:
                 self.send_at[target] = self.clock() + 3
 
     async def _send_entry(
-        self, subscription, entry, target, *, queue_id=None, sent_parts=None, translated=None
+        self, subscription, entry, target, *, queue_id=None, sent_parts=None, translated=None,
+        backlog=None,
     ):
         raw_parts = set(sent_parts or ())
         parts = logical_parts(raw_parts)
@@ -345,7 +361,8 @@ class Service:
                 await asyncio.to_thread(self.store.part_sent, queue_id, part)
 
         if use_forward(self.settings.group_forward_enabled, target, raw_parts):
-            batch = ForwardBatch(raw_parts, persist, self.forward_factory, target)
+            factory = backlog.connect if backlog is not None else self.forward_factory
+            batch = ForwardBatch(raw_parts, persist, factory, target)
         media_entry = entry
         snapshots = [part for part in parts if part.startswith("translation_media:")]
         if translated:
@@ -365,12 +382,38 @@ class Service:
                 await persist(part)
             parts.add(part)
 
+        async def image_for(part):
+            # Old forward_node tokens pin the actual URL, including translated covers.
+            return await self.client.image(part.removeprefix("image:"))
+
+        async def text_for(part):
+            if part.startswith("original_links:"):
+                return original_image_pages(entry)[int(part.split(":")[1])]
+            if part != "text":
+                raise FeedError("无法恢复合并转发正文")
+            # Old versions saved only the self-chat ID. Reuse the translation cache.
+            rendered = translated
+            if not rendered and snapshots and self.translator:
+                rendered = await self.translator(subscription, entry, target)
+            return body_text(rendered)
+
+        def body_text(rendered):
+            text = message_text(subscription, rendered.entry if rendered else entry)
+            if self.settings.send_images and len(media_entry.images) > 9:
+                text += "\n仅附前 9 张图片，其余图片请打开原链接查看。"
+            return text
+
         async def publish():
+            if backlog is not None:
+                await backlog.add(batch, text_for)
+                return
             if batch:
-                await batch.publish()
+                await batch.publish(
+                    image_for=image_for, text_for=text_for, logger=self.logger, entry_id=entry.id
+                )
                 self.logger.info(
-                    "[NIKKE] 动态合并转发完成：订阅=%s，动态=%s，目标=%s",
-                    subscription.name, entry.id, target,
+                    "[NIKKE] 动态%s完成：订阅=%s，动态=%s，目标=%s",
+                    batch.delivery_mode, subscription.name, entry.id, target,
                 )
 
         async def defer():
@@ -378,6 +421,10 @@ class Service:
                 if DEFERRED not in raw_parts:
                     await batch.mark(DEFERRED)
                 await publish()
+                if backlog is not None:
+                    # The acknowledged row resumes here on the next pass to enqueue
+                    # supplements. Never schedule them before the group sees the body.
+                    return False
             await asyncio.to_thread(
                 self.store.defer_images, subscription, media_entry, target, self.clock(), queue_id
             )
@@ -393,6 +440,9 @@ class Service:
             return await defer()
         if batch and PUBLISHED in raw_parts:
             return
+        if batch and batch.recovering:
+            await publish()
+            return
 
         if "text" not in parts:
             if queue_id is not None and (translated or snapshots):
@@ -401,10 +451,7 @@ class Service:
                     queue_id,
                     media_entry.images if translated else None,
                 )
-            text = message_text(subscription, translated.entry if translated else entry)
-            if self.settings.send_images and len(media_entry.images) > 9:
-                text += "\n仅附前 9 张图片，其余图片请打开原链接查看。"
-            await send_part("text", text, [])
+            await send_part("text", body_text(translated), [])
             self.logger.info(
                 "[NIKKE] 文字%s：订阅=%s，动态=%s，目标=%s",
                 "已暂存" if batch else "已发送", subscription.name, entry.id, target,
@@ -482,77 +529,125 @@ class Service:
         if not self.settings.enabled:
             return
         subscriptions = {s.key: s for s in self.settings.subscriptions}
-        for item in await asyncio.to_thread(self.store.due, self.clock()):
+        now = self.clock()
+        handled = set()
+        for item in await asyncio.to_thread(self.store.due, now):
             target = item["target"]
-            if self.send_at.get(target, 0) > self.clock():
+            if target in handled or self.send_at.get(target, 0) > self.clock():
                 continue
             subscription = subscriptions.get(item["source"])
             if subscription is None or target not in subscription.targets:
                 continue
+            if self.settings.group_forward_enabled and ":GroupMessage:" in target:
+                candidates = await asyncio.to_thread(self.store.forward_backlog, target, now)
+                ready = []
+                for row in candidates:
+                    sub = subscriptions.get(row["source"])
+                    if sub is None or target not in sub.targets:
+                        continue
+                    try:
+                        eligible = can_bundle(json.loads(row["sent_parts"]))
+                    except ValueError:
+                        eligible = False
+                    if not eligible:
+                        break  # Finish a previous partial send before starting a new card.
+                    ready.append((row, sub))
+                if len(ready) > 1:
+                    handled.add(target)
+                    await self._deliver_backlog(target, ready)
+                    continue
+            await self._deliver_item(item, subscription)
+
+    async def _deliver_backlog(self, target, ready):
+        backlog = ForwardBacklog(self.forward_factory, target)
+        ids = []
+        async with self.target_lock(target):
             try:
-                entry = Entry.from_dict(json.loads(item["payload"]))
-                parts = set(json.loads(item["sent_parts"]))
-                # A partly sent entry has already passed filtering; resume its media.
-                decision = (
-                    await self.assess(subscription, entry)
-                    if not parts
-                    else Decision("news", "继续未完成投递")
+                for item, sub in ready:
+                    if await self._deliver_item(item, sub, backlog):
+                        ids.append(item["queue_id"])
+                if not ids:
+                    return
+                try:
+                    count = await backlog.publish(self.client.image, self.logger)
+                except Exception as exc:
+                    await asyncio.to_thread(
+                        self.store.deliveries_failed, ids, self.clock(),
+                        "群消息投递失败：" + type(exc).__name__,
+                    )
+                    self.logger.warning(
+                        "[NIKKE] 积压动态合并转发失败，已安排重试：目标=%s，动态数=%d，原因=%s",
+                        target, len(ids), error_summary(exc),
+                    )
+                    return
+                await asyncio.to_thread(self.store.mark_parts, ids, PUBLISHED)
+                self.logger.info(
+                    "[NIKKE] 积压动态合并转发完成：目标=%s，动态数=%d，节点数=%d",
+                    target, len(ids), count,
                 )
+                for queue_id, (batch, _) in zip(ids, backlog.posts):
+                    if DEFERRED not in batch.parts:
+                        await asyncio.to_thread(self.store.delivered, queue_id)
+            finally:
+                self.send_at[target] = self.clock() + 3
+
+    async def _deliver_item(self, item, subscription, backlog=None):
+        target = item["target"]
+        try:
+            entry = Entry.from_dict(json.loads(item["payload"]))
+            parts = set(json.loads(item["sent_parts"]))
+            # A partly sent entry has already passed filtering; resume its media.
+            if not parts:
+                decision = await self.assess(subscription, entry)
                 if decision.skip:
                     await asyncio.to_thread(self.store.filtered, item["queue_id"])
                     self.logger.info(
                         "[NIKKE] 已过滤：订阅=%s，动态=%s，目标=%s，类别=%s，理由=%s",
-                        subscription.name,
-                        entry.id,
-                        target,
-                        decision.category,
+                        subscription.name, entry.id, target, decision.category,
                         json.dumps(decision.reason, ensure_ascii=False),
                     )
-                    continue
-                completed = await self.send_entry(
-                    subscription, entry, target, queue_id=item["queue_id"], sent_parts=parts
-                )
-            except ReferencePending as exc:
-                await asyncio.to_thread(
-                    self.store.translation_pending, item["queue_id"], exc.next_try
-                )
-                self.logger.debug(
-                    "[NIKKE] 等待同帖繁中参考：订阅=%s，动态=%s，下次=%s",
-                    subscription.name,
-                    entry.id,
-                    timestamp(exc.next_try),
-                )
-                continue
-            except Exception as exc:
-                error = (
-                    "翻译校验失败：" + str(exc)
-                    if isinstance(exc, TranslationValidationError)
-                    else "群消息投递失败：" + type(exc).__name__
-                )
-                await asyncio.to_thread(
-                    self.store.delivery_failed,
-                    item["queue_id"],
-                    self.clock(),
-                    error,
-                )
-                self.logger.warning(
-                    "[NIKKE] 自动投递失败，已安排重试：订阅=%s，目标=%s，动态=%s，原因=%s",
-                    subscription.name,
-                    target,
-                    item["entry_id"],
-                    error_summary(exc),
-                )
-            else:
-                if completed is False:
-                    continue
-                await asyncio.to_thread(self.store.delivered, item["queue_id"])
-                self.logger.info(
-                    "[NIKKE] 已记录投递成功：订阅=%s，目标=%s，动态=%s",
-                    subscription.name,
-                    target,
-                    item["entry_id"],
-                )
-            self.send_at[target] = self.clock() + 3
+                    return False
+            completed = await self.send_entry(
+                subscription, entry, target, queue_id=item["queue_id"], sent_parts=parts,
+                backlog=backlog,
+            )
+        except ReferencePending as exc:
+            await asyncio.to_thread(
+                self.store.translation_pending, item["queue_id"], exc.next_try
+            )
+            self.logger.debug(
+                "[NIKKE] 等待同帖繁中参考：订阅=%s，动态=%s，下次=%s",
+                subscription.name, item["entry_id"], timestamp(exc.next_try),
+            )
+            return False
+        except Exception as exc:
+            await self._delivery_error(item, subscription, exc)
+            if backlog is None:
+                self.send_at[target] = self.clock() + 3
+            return False
+        if backlog is not None:
+            return True
+        if completed is not False:
+            await asyncio.to_thread(self.store.delivered, item["queue_id"])
+            self.logger.info(
+                "[NIKKE] 已记录投递成功：订阅=%s，目标=%s，动态=%s",
+                subscription.name, entry.id, target,
+            )
+        return True
+
+    async def _delivery_error(self, item, subscription, exc):
+        error = (
+            "翻译校验失败：" + str(exc)
+            if isinstance(exc, TranslationValidationError)
+            else "群消息投递失败：" + type(exc).__name__
+        )
+        await asyncio.to_thread(
+            self.store.delivery_failed, item["queue_id"], self.clock(), error,
+        )
+        self.logger.warning(
+            "[NIKKE] 自动投递失败，已安排重试：订阅=%s，目标=%s，动态=%s，原因=%s",
+            subscription.name, item["target"], item["entry_id"], error_summary(exc),
+        )
 
     def subscription(self, name: str) -> Subscription:
         for sub in self.settings.subscriptions:

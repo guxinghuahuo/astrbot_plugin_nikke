@@ -63,9 +63,24 @@ class Store(CalendarStore, ImageFallbackStore, TranslationStore):
             )
             self.db.commit()
         self._backfill_archive()
+        self._wake_legacy_forwards()
         self.init_calendar()
         self.init_image_fallback()
         self.init_translation()
+
+    def _wake_legacy_forwards(self):
+        """Give stalled pre-upgrade batches one early retry without resetting backoff."""
+        with self.db:
+            if self.db.execute(
+                "INSERT OR IGNORE INTO archive_meta VALUES('forward_bytes_retry_v1')"
+            ).rowcount:
+                self.db.execute(
+                    """UPDATE deliveries SET next_try=0
+                    WHERE status='pending' AND attempts>=3
+                    AND last_error='群消息投递失败：ActionFailed'
+                    AND instr(sent_parts,'forward_node:') AND instr(sent_parts,'image:')
+                    AND NOT instr(sent_parts,'forward_published')"""
+                )
 
     def _backfill_archive(self):
         """Recover available pre-archive bodies once; never alter delivery state."""
@@ -227,8 +242,8 @@ class Store(CalendarStore, ImageFallbackStore, TranslationStore):
 
     def due(self, now: float) -> list[dict]:
         with self.lock:
-            # Preserve order except for unsent posts backing off after invalid translation.
-            # Such a post remains retryable but must not hold every later announcement.
+            # Let later posts through while a repeatedly failing item backs off.
+            # Once due, the oldest retry takes priority again.
             rows = self.db.execute(
                 """
                 SELECT d.rowid AS queue_id,d.* FROM deliveries d
@@ -237,8 +252,8 @@ class Store(CalendarStore, ImageFallbackStore, TranslationStore):
                     SELECT 1 FROM deliveries older
                     WHERE older.source=d.source AND older.target=d.target
                     AND older.status='pending'
-                    AND NOT (older.last_error LIKE '翻译校验失败：%'
-                        AND older.next_try>? AND older.sent_parts='[]')
+                    AND NOT (older.next_try>? AND (older.attempts>=3 OR
+                        (older.last_error LIKE '翻译校验失败：%' AND older.sent_parts='[]')))
                     AND (older.sort_ts<d.sort_ts OR
                         (older.sort_ts=d.sort_ts AND older.rowid<d.rowid))
                 ) ORDER BY d.sort_ts,d.rowid LIMIT 20
@@ -246,6 +261,27 @@ class Store(CalendarStore, ImageFallbackStore, TranslationStore):
                 (now, now),
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def forward_backlog(self, target, now):
+        """Gather the ready prefix of each source for one group, without the poll limit."""
+        with self.lock:
+            rows = self.db.execute(
+                """SELECT rowid AS queue_id,* FROM deliveries
+                WHERE target=? AND status='pending' ORDER BY sort_ts,rowid""",
+                (target,),
+            )
+            blocked, ready = set(), []
+            for row in rows:
+                if row["source"] in blocked:
+                    continue
+                if row["next_try"] <= now:
+                    ready.append(dict(row))
+                elif row["attempts"] < 3 and not (
+                    (row["last_error"] or "").startswith("翻译校验失败：")
+                    and row["sent_parts"] == "[]"
+                ):
+                    blocked.add(row["source"])
+            return ready
 
     def delivered(self, queue_id: int):
         with self.lock, self.db:
@@ -266,19 +302,24 @@ class Store(CalendarStore, ImageFallbackStore, TranslationStore):
             )
 
     def part_sent(self, queue_id: int, part: str):
+        self.mark_parts([queue_id], part)
+
+    def mark_parts(self, queue_ids, part):
+        """Commit a shared forward receipt for every included entry in one transaction."""
         with self.lock, self.db:
-            row = self.db.execute(
-                "SELECT sent_parts FROM deliveries WHERE rowid=?", (queue_id,)
-            ).fetchone()
-            if row is None:
-                raise RuntimeError("投递记录不存在")
-            parts = json.loads(row[0])
-            if part not in parts:
-                parts.append(part)
-            self.db.execute(
-                "UPDATE deliveries SET sent_parts=? WHERE rowid=?",
-                (json.dumps(parts, ensure_ascii=False), queue_id),
-            )
+            for queue_id in queue_ids:
+                row = self.db.execute(
+                    "SELECT sent_parts FROM deliveries WHERE rowid=?", (queue_id,)
+                ).fetchone()
+                if row is None:
+                    raise RuntimeError("投递记录不存在")
+                parts = json.loads(row[0])
+                if part not in parts:
+                    parts.append(part)
+                self.db.execute(
+                    "UPDATE deliveries SET sent_parts=? WHERE rowid=?",
+                    (json.dumps(parts, ensure_ascii=False), queue_id),
+                )
 
     def filter_result(self, key: str) -> dict | None:
         with self.lock:
@@ -313,17 +354,26 @@ class Store(CalendarStore, ImageFallbackStore, TranslationStore):
             )
 
     def delivery_failed(self, queue_id: int, now: float, error: str):
+        self.deliveries_failed([queue_id], now, error)
+
+    def deliveries_failed(self, queue_ids, now, error):
+        """Retry a rejected card together, even if its posts had different histories."""
         with self.lock, self.db:
-            row = self.db.execute(
-                "SELECT attempts FROM deliveries WHERE rowid=?", (queue_id,)
-            ).fetchone()
-            if row is None:
+            pending = []
+            for queue_id in queue_ids:
+                row = self.db.execute(
+                    "SELECT attempts FROM deliveries WHERE rowid=? AND status='pending'",
+                    (queue_id,),
+                ).fetchone()
+                if row is not None:
+                    pending.append((queue_id, row[0]))
+            if not pending:
                 return
-            attempts = row[0] + 1
-            delay = min(3600, 60 * 2 ** min(attempts - 1, 8))
-            self.db.execute(
-                "UPDATE deliveries SET attempts=?,next_try=?,last_error=? WHERE rowid=?",
-                (attempts, now + delay, error, queue_id),
+            attempts = min(count for _, count in pending)
+            delay = min(3600, 60 * 2 ** min(attempts, 8))
+            self.db.executemany(
+                "UPDATE deliveries SET attempts=attempts+1,next_try=?,last_error=? WHERE rowid=?",
+                [(now + delay, error, queue_id) for queue_id, _ in pending],
             )
 
     def status(self, key: str) -> dict:

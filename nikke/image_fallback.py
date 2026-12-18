@@ -446,20 +446,28 @@ class ImageFallbackService:
 
             batch = ForwardBatch(parts, persist, factory, job["target"])
             prepared = logical_parts(parts)
-            if job["kind"] == "bilibili":
-                for index, notice in enumerate(supplement_notices(original, chosen)):
-                    token = "notice:" + str(index)
-                    if token not in prepared:
-                        if await self.expired(job):
-                            return
-                        await batch.stage(token, notice, [])
-            else:
-                if "notice:0" not in prepared:
+            notices = (
+                supplement_notices(original, chosen) if job["kind"] == "bilibili"
+                else ["【国际服动态补充原图】\n原链接：" + original.link]
+            )
+
+            async def text_for(part):
+                return notices[int(part.split(":")[1])]
+
+            async def image_for(part):
+                if await self.expired(job):
+                    raise FeedError("补图已到期")
+                data = await self.client.image(chosen.images[int(part.split(":")[1])])
+                if await self.expired(job):
+                    raise FeedError("补图已到期")
+                return data
+
+            for index, notice in enumerate(notices):
+                token = "notice:" + str(index)
+                if token not in prepared:
                     if await self.expired(job):
                         return
-                    await batch.stage(
-                        "notice:0", "【国际服动态补充原图】\n原链接：" + original.link, []
-                    )
+                    await batch.stage(token, notice, [])
             for index, url in enumerate(chosen.images[:9]):
                 token = "image:" + str(index)
                 if token in prepared:
@@ -475,10 +483,14 @@ class ImageFallbackService:
                 await batch.stage(token, "", [data])
             if await self.expired(job):
                 return
-            await batch.publish()
+            await batch.publish(
+                image_for=image_for, text_for=text_for, logger=self.logger, entry_id=job["entry_id"]
+            )
             await asyncio.to_thread(self.store.image_job_complete, job)
-            self.logger.info("[NIKKE] 补图合并转发完成：动态=%s，目标=%s",
-                             job["entry_id"], job["target"])
+            self.logger.info(
+                "[NIKKE] 补图%s完成：动态=%s，目标=%s",
+                batch.delivery_mode, job["entry_id"], job["target"],
+            )
 
     async def persist_part(self, job, parts):
         await asyncio.to_thread(
