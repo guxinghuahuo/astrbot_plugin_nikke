@@ -429,9 +429,28 @@ v0.1.6 改为工具 `nikke_query_official_posts(start_date, end_date)`。由模�
 - 翻译成功后缓存译文，多群及失败续传复用；先发译文，再逐张发送配图：优先同帖繁中原图，剔除已知 VIOLATION 占位图。如果繁中无可用原图，则使用所选语言原图。占位图触发回退时记录 WARNING，旧译文缓存和未完成投递中的占位图地址也会修正。正常推送不附加 AI 译文说明或繁中配图来源链接，保留所选语言原帖链接。所选图片地址与投递进度一并持久化，失败重试、重载或之后关闭翻译开关均沿用既定配图。繁中原图全部下载失败时仍可按已有开关进入 bilibili 配图回退，原始国际服图片直链保留。翻译不调用 Jev 或内容筛选，不向模型提交图片。
 - `/nikke 最新` 使用相同翻译流程，但手动预览缺少参考时会立即提示稍后重试，不在命令中阻塞等待十分钟，也不创建额外推送任务。`/nikke 检查` 只检查 RSS，不调用翻译模型。`/nikke 状态` 显示翻译开关及等待上限。
 
-翻译复用 AstrBot 已配置的模型和认证，不修改共享聊天配置。**OpenAI 兼容聊天适配器**通过其 SDK 发送本次翻译的思考控制参数，不继承共享聊天请求体；其他适配器通过 AstrBot 标准模型接口翻译，不支持逐次关闭思考时允许使用默认模式。因 AstrBot 4.10.4 的 OpenAI 兼容适配器不会将部分逐次调用参数传入请求，使用此类模型时通过其 SDK 客户端单独发送翻译请求。「关闭翻译模型思考」默认开启；关闭后不附加思考控制参数，允许模型使用默认模式（不强制开启思考）。开启时，内置 Qwen（`enable_thinking=false`）和 DeepSeek（`thinking.type=disabled`）两种接口，`auto` 按模型名识别。未知模型也可以正常翻译。接口明确拒绝关闭思考参数（HTTP 400/422，错误指出对应参数）时，移除参数重试一次，并在本次插件运行期间记住该模型/参数组合；认证失败、限流、服务错误和其他参数错误不会触发这种回退。模型仍返回思考时，使用最终译文；思考字段或前置 `<think>` 块不会发送到群。两次调用共用一个翻译超时上限。
+翻译复用 AstrBot 已配置的模型和认证，不修改共享聊天配置。「关闭翻译模型思考」默认开启，推荐将「关闭思考的接口方式」设为 <code>auto</code>，自定义参数留空。关闭开关后使用模型默认策略。自动识别使用模型 ID，支持带服务商路径的名称。
 
-「自定义关闭思考参数」支持 JSON 键值对和嵌套对象，仅在关闭思考开关开启时发送；同名顶层键覆盖内置值，选择 `custom` 时只发送自定义参数。比如模型服务商采用以下格式时可以填写：
+| 模型 | 自动策略 |
+|---|---|
+| Qwen、DeepSeek（不含 reasoner）、GLM 4.5/4.6/4.7/5 系列 | 分别使用 enable_thinking=false 或 thinking.type=disabled 请求关闭 |
+| GPT-5、GPT-5 mini/nano | minimal |
+| GPT-5.1 起的常规 GPT-5.x | none |
+| GPT-6、o1、o3、o4-mini 等支持调节的推理模型 | low |
+| Gemini 2.5 Flash / Flash-Lite | 原生预算 0，兼容接口 none |
+| Gemini 2.5 Pro | 原生预算 128，兼容接口 low |
+| Gemini 3 系列 Flash、Gemini Helium | minimal，Gemini 3.7 使用 low |
+| Gemini 3 系列 Pro、Gemini 4 系列 | low |
+
+none 表示请求关闭，minimal 和 low 仍允许推理。实际支持取决于模型和服务商。GPT-4o、GPT-4.1、GPT-5 的 Chat、Pro、Codex 专用变体及未识别模型不自动附加推理参数。
+
+- OpenAI 兼容聊天接口通过 SDK 发送单次请求。模型名称是自定义别名时，可选 reasoning_none、reasoning_minimal、reasoning_low，分别发送对应的 reasoning_effort。
+- 原生 Gemini 在 auto 且未填写自定义参数时，通过 AstrBot 的 Google Gen AI 客户端设置单次请求的 thinking_config。其他原生适配器沿用 AstrBot 默认配置。
+- 接口明确拒绝思考参数（HTTP 400/422 并指出对应参数）时，使用默认模式重试一次，运行期间记住拒绝结果。认证失败、限流及服务错误不会触发此回退。两次调用共用翻译超时上限。仅发送最终译文。
+
+参考 [Gemini 兼容接口](https://ai.google.dev/gemini-api/docs/openai#thinking)、[Gemini 原生思考配置](https://ai.google.dev/gemini-api/docs/thinking)、[OpenAI 推理模型](https://developers.openai.com/api/docs/guides/reasoning)、[GLM 思考参数](https://docs.z.ai/guides/llm/glm-5)。
+
+OpenAI 兼容接口的「自定义关闭思考参数」支持 JSON 键值对和嵌套对象，仅在关闭思考开关开启时发送；同名顶层键覆盖内置值，选择 `custom` 时只发送自定义参数。比如模型服务商采用以下格式时可以填写：
 
 ```json
 {"chat_template_kwargs":{"enable_thinking":false}}

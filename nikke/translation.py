@@ -132,11 +132,50 @@ class Translated:
     reference_link: str = ""
 
 
+def model_name(model):
+    # Accept provider/model, models/model and gateway routing suffixes.
+    return model.strip().lower().rsplit("/", 1)[-1].split(":", 1)[0]
+
+
+def openai_reasoner(name):
+    return bool(re.match(r"^(?:gpt-[56](?:[.-]|$)|o(?:1|3|4)(?:-|$))", name))
+
+
+def reasoning_effort(name):
+    if name.startswith("gemini-"):
+        if name.startswith("gemini-2.5-flash"):
+            return "none"
+        if name.startswith(("gemini-2.5-pro", "gemini-4-", "gemini-3.7-")):
+            return "low"
+        if name.startswith("gemini-helium") or re.match(r"gemini-3(?:\.\d+)?-flash", name):
+            return "minimal"
+        if re.match(r"gemini-3(?:\.\d+)?-pro", name):
+            return "low"
+    if openai_reasoner(name):
+        if any(tag in name for tag in ("-pro", "-codex", "-chat", "deep-research")):
+            return None
+        if name.startswith("gpt-6"):
+            return "low"
+        if name.startswith("gpt-5."):
+            return "none"
+        if name.startswith("gpt-5"):
+            return "minimal"
+        if not name.startswith(("o1-mini", "o1-preview")):
+            return "low"
+    return None
+
+
 def thinking_parameters(model, mode, custom=None):
     """Built-in vendor parameters with user overrides; unknown models use defaults."""
     if mode == "auto":
         lower = model.lower()
-        if "qwen" in lower:
+        name = model_name(model)
+        effort = reasoning_effort(name)
+        if effort:
+            mode = "reasoning_" + effort
+        elif name.startswith(("glm-4.5", "glm-4.6", "glm-4.7", "glm-5")):
+            mode = "thinking"
+        elif "qwen" in lower:
             mode = "enable_thinking"
         elif "deepseek" in lower and "reasoner" not in lower:
             mode = "thinking"
@@ -146,6 +185,8 @@ def thinking_parameters(model, mode, custom=None):
         parameters = {"enable_thinking": False}
     elif mode == "thinking":
         parameters = {"thinking": {"type": "disabled"}}
+    elif mode in ("reasoning_none", "reasoning_minimal", "reasoning_low"):
+        parameters = {"reasoning_effort": mode.removeprefix("reasoning_")}
     elif mode == "custom":
         parameters = {}
     else:
@@ -154,12 +195,15 @@ def thinking_parameters(model, mode, custom=None):
 
 
 def unsupported_parameters(exc, parameters):
-    if getattr(exc, "status_code", None) not in (400, 422):
+    if getattr(exc, "status_code", getattr(exc, "code", None)) not in (400, 422):
         return False
     # Inspect only for branching. Never log upstream bodies or credentials.
     detail = str(getattr(exc, "body", "")) + str(exc)
     detail = detail.lower()
-    mentions_key = any(str(key).lower() in detail for key in parameters)
+    keys = set(parameters)
+    if "thinking_config" in keys:
+        keys.update(("thinking_budget", "thinking_level", "thinkingbudget", "thinkinglevel"))
+    mentions_key = any(str(key).lower() in detail for key in keys)
     rejection = any(
         word in detail
         for word in (
@@ -345,6 +389,19 @@ class Translator:
                     getattr(getattr(sdk_client, "chat", None), "completions", None), "create", None
                 )
             )
+            native_generate = getattr(getattr(sdk_client, "models", None), "generate_content", None)
+            name = model_name(model)
+            native = (
+                not compatible and callable(native_generate) and name.startswith("gemini-")
+                and options.disable_thinking and options.thinking_mode == "auto"
+                and not options.custom_parameters and "reasoning_effort" in parameters
+            )
+            if native:
+                if name.startswith("gemini-2.5-"):
+                    config = {"thinking_budget": 128 if "-pro" in name else 0}
+                else:
+                    config = {"thinking_level": parameters["reasoning_effort"].upper()}
+                parameters = {"thinking_config": config}
             identity = [
                 "zh-images-v1",
                 provider_id,
@@ -399,12 +456,40 @@ class Translator:
                 ).hexdigest()
                 use_parameters = parameters if capability_key not in self.unsupported else {}
                 policy = "请求关闭" if use_parameters else "允许（模型默认）"
+                if use_parameters and native:
+                    key_name, value = next(iter(config.items()))
+                    policy = f"请求 {key_name}={value}"
+                elif use_parameters.get("reasoning_effort") in ("low", "minimal", "none"):
+                    policy = "请求 reasoning_effort=" + use_parameters["reasoning_effort"]
+                used_native = False
 
                 async def generate():
-                    nonlocal policy
+                    nonlocal policy, used_native
+                    if native and use_parameters:
+                        try:
+                            response = await native_generate(
+                                model=model, contents=payload,
+                                config={
+                                    "system_instruction": prompt,
+                                    "max_output_tokens": 8192,
+                                    "safety_settings": getattr(provider, "safety_settings", None),
+                                    **use_parameters,
+                                },
+                            )
+                        except Exception as exc:
+                            if not unsupported_parameters(exc, use_parameters):
+                                raise
+                            self.unsupported.add(capability_key)
+                            self.logger.warning(
+                                "[NIKKE] Gemini 拒绝翻译思考参数，改用适配器默认配置：订阅=%s",
+                                sub.name,
+                            )
+                        else:
+                            used_native = True
+                            return response
                     if client is None:
-                        policy = "适配器不支持逐次思考控制，使用模型默认模式"
-                        if options.disable_thinking:
+                        policy = "使用适配器默认配置"
+                        if options.disable_thinking and not native:
                             self.logger.warning(
                                 "[NIKKE] 翻译适配器不支持逐次关闭思考，允许模型默认模式：订阅=%s",
                                 sub.name,
@@ -424,9 +509,10 @@ class Translator:
                             {"role": "user", "content": payload},
                         ],
                         stream=False,
-                        max_tokens=8192,
                         extra_body=use_parameters,
                     )
+                    limit = "max_completion_tokens" if openai_reasoner(name) else "max_tokens"
+                    kwargs[limit] = 8192
                     try:
                         return await client.chat.completions.create(**kwargs)
                     except Exception as exc:
@@ -451,6 +537,14 @@ class Translator:
                     if getattr(response.choices[0].message, "reasoning_content", None):
                         policy = "模型返回思考，采用最终译文"
                     text = response.choices[0].message.content
+                elif used_native:
+                    if not response.candidates or response.candidates[0].finish_reason != "STOP":
+                        raise FeedError("翻译输出未正常完成，保留任务重试")
+                    # Only the final text parts belong in the translation.
+                    text = "".join(
+                        part.text for part in response.candidates[0].content.parts
+                        if not getattr(part, "thought", False) and getattr(part, "text", None)
+                    )
                 else:
                     text = response.completion_text
                 warnings = []

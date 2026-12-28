@@ -138,6 +138,24 @@ def test_configuration_and_schema_defaults():
         ("ppio/qwen/qwen3.8-flash", "auto", {"enable_thinking": False}),
         ("deepseek-v4-flash", "auto", {"thinking": {"type": "disabled"}}),
         ("other", "enable_thinking", {"enable_thinking": False}),
+        ("openai/gpt-5.1", "auto", {"reasoning_effort": "none"}),
+        ("GPT-5.4-mini-2026-03-17", "auto", {"reasoning_effort": "none"}),
+        ("openai/gpt-5-mini", "auto", {"reasoning_effort": "minimal"}),
+        ("o3-mini", "auto", {"reasoning_effort": "low"}),
+        ("gpt-6.2-sol", "auto", {"reasoning_effort": "low"}),
+        ("o4-mini", "auto", {"reasoning_effort": "low"}),
+        ("chatgpt-4o-latest", "auto", {}),
+        ("gpt-5-pro", "auto", {}),
+        ("gpt-5.2-chat-latest", "auto", {}),
+        ("google/gemini-2.5-flash-lite", "auto", {"reasoning_effort": "none"}),
+        ("gemini-2.5-pro", "auto", {"reasoning_effort": "low"}),
+        ("models/gemini-3-flash-preview", "auto", {"reasoning_effort": "minimal"}),
+        ("gemini-3.1-pro-preview", "auto", {"reasoning_effort": "low"}),
+        ("gemini-3.7-flash", "auto", {"reasoning_effort": "low"}),
+        ("gemini-4-neon", "auto", {"reasoning_effort": "low"}),
+        ("gemini-2.0-flash", "auto", {}),
+        ("z-ai/glm-4.7", "auto", {"thinking": {"type": "disabled"}}),
+        ("glm-5", "auto", {"thinking": {"type": "disabled"}}),
         ("deepseek-v4-flash", "enable_thinking", {"enable_thinking": False}),
     ],
 )
@@ -456,6 +474,10 @@ def test_wait_queue_then_translated_text_before_original_images(tmp_path):
             {"chat_template_kwargs": {"enable_thinking": False}},
         ),
         ("thinking", False, {"anything": False}, {}),
+        ("auto", True, {}, {"reasoning_effort": "none"}),
+        ("reasoning_low", True, {}, {"reasoning_effort": "low"}),
+        ("reasoning_none", True, {}, {"reasoning_effort": "none"}),
+        ("reasoning_minimal", True, {}, {"reasoning_effort": "minimal"}),
     ],
 )
 @pytest.mark.parametrize("reject", [False, True])
@@ -474,6 +496,11 @@ def test_actual_sdk_http_body_disables_thinking(tmp_path, mode, disable, custom,
             custom_parameters=custom,
         ),
     )
+    if mode == "auto":
+        f.provider.get_model = lambda: "gpt-5.4"
+    elif mode.startswith("reasoning_"):
+        assert TranslationSettings.from_dict({"thinking_mode": mode}).thinking_mode == mode
+        f.provider.get_model = lambda: "custom-model"
     packets = []
 
     async def handler(request):
@@ -521,10 +548,14 @@ def test_actual_sdk_http_body_disables_thinking(tmp_path, mode, disable, custom,
             assert len(packets) == (2 if reject and expected else 1)
             body = packets[-1]
             assert body["stream"] is False
+            limit = "max_completion_tokens" if mode == "auto" else "max_tokens"
+            assert body[limit] == 8192
+            if expected:
+                assert all(packets[0][k] == v for k, v in expected.items())
             assert {
                 k: v
                 for k, v in body.items()
-                if k not in ("model", "messages", "stream", "max_tokens")
+                if k not in ("model", "messages", "stream", limit)
             } == ({} if reject else expected)
             assert "extra_body" not in body and "tools" not in body
             assert f.provider.provider_config["custom_extra_body"]["thinking"]["type"] == "enabled"
@@ -1129,3 +1160,86 @@ def test_cleanup_does_not_relax_content_link_validation():
 def test_cleanup_switch_requires_bool(value):
     with pytest.raises(ValueError):
         TranslationSettings.from_dict({"remove_promotions": value})
+
+
+@pytest.mark.parametrize("model,expected", [
+    ("gemini-2.5-flash", {"thinkingBudget": 0}),
+    ("gemini-2.5-pro", {"thinkingBudget": 128}),
+    ("gemini-3-flash-preview", {"thinkingLevel": "MINIMAL"}),
+    ("gemini-3.1-pro-preview", {"thinkingLevel": "LOW"}),
+])
+def test_native_gemini_sdk_wire(tmp_path, model, expected):
+    genai = pytest.importorskip("google.genai")
+    from aiohttp import web
+
+    f = fixture(tmp_path)
+    f.provider.get_model = lambda: model
+    packets = []
+
+    async def handler(request):
+        packets.append(await request.json())
+        return web.json_response({"candidates": [{
+            "finishReason": "STOP",
+            "content": {"role": "model", "parts": [
+                {"thought": True, "text": "private reasoning"},
+                {"text": json.dumps(translation_result())},
+            ]},
+        }]})
+
+    async def run():
+        app = web.Application()
+        app.router.add_post("/{tail:.*}", handler)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        client = genai.Client(api_key="local-test", http_options={
+            "base_url": f"http://127.0.0.1:{port}",
+            "async_client_args": {"trust_env": False},
+        })
+        f.provider.client = client.aio
+        try:
+            result = await f.translator.render(f.sub, post(), TARGET)
+            assert "桃乐丝" in result.entry.text and "private reasoning" not in result.entry.text
+            # Google SDK versions can serialize the nested config in either casing.
+            actual = packets[0]["generationConfig"]["thinkingConfig"]
+            aliases = {"thinking_budget": "thinkingBudget", "thinking_level": "thinkingLevel"}
+            assert {aliases.get(k, k): v for k, v in actual.items()} == expected
+            assert "systemInstruction" in packets[0]
+        finally:
+            await client.aio.aclose()
+            client.close()
+            await runner.cleanup()
+
+    try:
+        asyncio.run(run())
+    finally:
+        f.db.close()
+
+
+@pytest.mark.parametrize("status,disabled", [(400, True), (429, True), (400, False)])
+def test_gemini_native_fallback_only_for_explicit_rejection(tmp_path, status, disabled):
+    f = fixture(tmp_path)
+    f.provider.get_model = lambda: "gemini-3-flash-preview"
+    f.translator.settings = replace(
+        f.cfg, translation=replace(f.cfg.translation, disable_thinking=disabled)
+    )
+    err = RuntimeError("Unsupported thinkingLevel")
+    err.code = status
+    generate = AsyncMock(side_effect=err)
+    f.provider.client = SimpleNamespace(models=SimpleNamespace(generate_content=generate))
+    f.context.llm_generate = AsyncMock(return_value=SimpleNamespace(
+        completion_text=json.dumps(translation_result())
+    ))
+    try:
+        if status == 429:
+            with pytest.raises(FeedError):
+                asyncio.run(f.translator.render(f.sub, post(), TARGET))
+            f.context.llm_generate.assert_not_awaited()
+        else:
+            assert asyncio.run(f.translator.render(f.sub, post(), TARGET)).referenced
+            f.context.llm_generate.assert_awaited_once()
+        assert generate.await_count == int(disabled)
+    finally:
+        f.db.close()

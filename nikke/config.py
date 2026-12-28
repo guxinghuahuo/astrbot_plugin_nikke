@@ -327,7 +327,10 @@ class TranslationSettings:
                 raise ValueError(f"翻译 {key} 必须为 {low}～{high} 的整数")
             values.append(value)
         mode = section.get("thinking_mode", "auto")
-        if mode not in ("auto", "enable_thinking", "thinking", "custom"):
+        if mode not in (
+            "auto", "enable_thinking", "thinking", "custom",
+            "reasoning_none", "reasoning_minimal", "reasoning_low",
+        ):
             raise ValueError("翻译关闭思考方式无效")
         disable = section.get("disable_thinking", True)
         if type(disable) is not bool:

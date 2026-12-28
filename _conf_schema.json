@@ -237,7 +237,7 @@
         "description": "翻译模型",
         "default": "",
         "_special": "select_provider",
-        "hint": "选择 AstrBot 已配置的模型；留空使用目标群当前模型。OpenAI兼容接口可附加关闭思考参数，其他适配器使用模型默认模式。只提交文字，不提交图片。"
+        "hint": "选择 AstrBot 已配置的模型；留空使用目标群当前模型。支持 OpenAI 兼容接口与原生 Gemini 自动思考控制。只提交文字，不提交图片。"
       },
       "wait_minutes": {
         "type": "int",
@@ -275,9 +275,12 @@
           "auto",
           "enable_thinking",
           "thinking",
+          "reasoning_none",
+          "reasoning_minimal",
+          "reasoning_low",
           "custom"
         ],
-        "hint": "仅在关闭思考开关开启时生效。auto：按名称识别 Qwen 或 DeepSeek；enable_thinking：Qwen 的 enable_thinking=false；thinking：DeepSeek 的 thinking.type=disabled；custom：只使用下方自定义参数。auto未识别时允许模型默认模式。"
+        "hint": "推荐 auto，按模型名适配 Qwen、DeepSeek、GLM、Gemini、GPT-5、GPT-6 和 o 系列。无法关闭时尽量降低推理强度。原生 Gemini 请用 auto 并留空自定义参数。兼容接口可手动选 reasoning_none、reasoning_minimal、reasoning_low 指定 reasoning_effort，或用 enable_thinking（Qwen）、thinking（DeepSeek、GLM）、custom（只用自定义参数）。"
       },
       "custom_parameters": {
         "type": "text",
